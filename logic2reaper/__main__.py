@@ -13,13 +13,18 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(
         prog="logic2reaper",
         description="Convert a Logic Pro 9 project (.logic) to a REAPER project (.rpp). "
-                    "Audio clips only: no plug-ins, no MIDI, no automation.")
+                    "Audio clips, faders, pan, bus routing, sends, volume and pan automation. "
+                    "No plug-ins, no MIDI.")
     ap.add_argument("project", type=Path, help="the .logic package folder")
     ap.add_argument("-o", "--output", type=Path,
                     help="output .rpp file (default: next to the .logic package)")
     ap.add_argument("--audio-root", type=Path,
                     help="folder to search for audio files (default: the folder that holds the .logic package)")
     ap.add_argument("--list", action="store_true", help="print the clips and do not write a file")
+    ap.add_argument("--automation-points", choices=("fit", "nodes", "all"), default="fit",
+                    help="Logic stores a ramp as two nodes plus many generated points. "
+                         "fit (default): the nodes, plus the fewest points that keep Logic's fade curve. "
+                         "nodes: the nodes only. all: each point in the file")
     args = ap.parse_args(argv)
 
     project = args.project.resolve()
@@ -28,14 +33,14 @@ def main(argv=None) -> int:
     except (OSError, logic9.FormatError) as e:
         print(f"error: {e}", file=sys.stderr)
         return 1
-    arr = arrange(doc)
+    arr = arrange(doc, args.automation_points)
 
     if args.list:
         for i, track in enumerate(arr.tracks, 1):
             print(f"{i:3} {track.name}")
             for c in track.clips:
-                flags = "".join(("M" if c.muted else "", "L" if c.looped else ""))
-                print(f"      {c.position:10.3f}s  {c.length:9.3f}s  {flags:2} {c.name}  [{c.file.name} @{c.offset:.3f}s]")
+                flags = "".join(("M" if c.muted else "", "L" if c.looped else "", "F" if c.stretch or c.rate != 1 else ""))
+                print(f"      {c.position:10.3f}s  {c.length:9.3f}s  {flags:3} {c.name}  [{c.file.name} @{c.offset:.3f}s]")
     else:
         package = project if project.is_dir() else project.parent.parent
         out = args.output or package.with_suffix(".rpp")
@@ -51,6 +56,37 @@ def main(argv=None) -> int:
     print(f"{len(arr.tracks)} tracks, {clips} clips, tempo {arr.tempo[0][1]:g}, "
           f"project starts at bar {arr.start_bar}")
     print(f"skipped: {arr.skipped_takes} inactive takes, {arr.skipped_midi} MIDI or empty regions")
+    if arr.muted_tracks:
+        print(f"muted: {len(arr.muted_tracks)} tracks had mute on in Logic: {', '.join(arr.muted_tracks)}")
+    faders = sum(1 for t in arr.tracks if t.gain != 1.0)
+    pans = sum(1 for t in arr.tracks if t.pan != 0.0)
+    print(f"mixer: {faders} tracks with a fader level, {pans} tracks with a pan position")
+    routed = sum(1 for t in arr.tracks if t.outputs)
+    if routed:
+        print(f"buses: {routed} tracks send their output to a bus track "
+              f"({arr.added_buses} bus tracks added at the end of the track list)")
+    sends = sum(len(t.sends) for t in arr.tracks)
+    if sends:
+        print(f"sends: {sends} sends to effect bus tracks")
+    if arr.muted_returns:
+        print(f"muted: {len(arr.muted_returns)} effect bus tracks, because their plug-ins do not convert: "
+              f"{', '.join(arr.muted_returns)}")
+    for label, curves in (("volume", [t.volume for t in arr.tracks if t.volume]),
+                          ("pan", [t.pan_points for t in arr.tracks if t.pan_points])):
+        if curves:
+            print(f"automation: {label} curves on {len(curves)} tracks ({sum(map(len, curves))} points)")
+    if arr.automation_points:
+        print(f"automation: the Logic file has {arr.automation_points} points; "
+              f"mode '{args.automation_points}' selects which points to keep")
+    if arr.skipped_automation:
+        print(f"not converted: automation of {len(arr.skipped_automation)} channel strips with no track: "
+              f"{', '.join(arr.skipped_automation)}")
+    if arr.soloed:
+        print(f"not converted: solo was on in Logic for: {', '.join(arr.soloed)}")
+    if arr.flexed:
+        print(f"flex: {arr.flexed} clips have stretch markers or a play rate")
+    if arr.crossfades:
+        print(f"crossfades: {arr.crossfades}")
     if arr.trimmed_overlaps:
         print(f"trimmed: {arr.trimmed_overlaps} clips that overlapped the next clip on the track")
     for w in dict.fromkeys(arr.warnings):

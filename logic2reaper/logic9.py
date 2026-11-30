@@ -17,13 +17,15 @@ N_HEADS = 36
 L_SIGNATURE = 1
 L_TEMPO = 3
 L_AUDIO_FILES = 11
+L_ENVIRONMENT = 14        # environment objects. One of them is the mixer
 L_INSTRUMENTS = 20
 L_SEQUENCES = 23
 MAIN_SEQUENCE = 1         # index of the arrange sequence in L_SEQUENCES
+AUTOMATION_SEQUENCE = 2   # folder with one automation sequence for each channel strip
 
 TICKS_PER_QUARTER = 960
 FOLDER_START = 34560      # event position that means "start of this folder"
-BAR_1 = 38400             # position of bar 1 in the tempo and signature lists
+GLOBAL_START = 38400      # position of the project start in the tempo and automation lists
 
 SEQ_BASE_SIZE = 0x32E     # sequence header size without track records
 SEQ_START = 0x2F8         # i32: start of the sequence, in ticks from bar 1
@@ -36,10 +38,31 @@ EV_FOLDER = 0x20          # region that points to another sequence
 EV_AUDIO = 0x24           # region that points to an audio region
 EV_SIGNATURE = 0x30
 EV_TEMPO = 0x60
+EV_FADER = 0xB0           # automation point
 EV_END = 0xF1
+CC_VOLUME = 7
+CC_PAN = 10
+POINT_GENERATED = 0x40    # byte 15 of an automation point that Logic wrote between two nodes
+FADER_0_DB = 90.0         # fader value for 0 dB. The range is 0 to 127 (+6 dB)
+ROW_FLEX = 0xAA           # byte 7 of a flex marker row
+
+# Channel strip records in the mixer object.
+MIXER_TABLE = 0x84        # offset of the record offset table in the mixer object
+OBJECT_TAG = 0x1234       # u16 at +0x0a of the mixer object and of each record
+STRIP_HEADER_MIN = 0x7C   # the part with fixed offsets. The record header is 0xa8 to 0xb4 bytes
+STRIP_BLOCKS = 0x7C       # table of block offsets (sends, plug-ins). It ends at the header end
+SEND_BLOCK_SIZE = 0x2C
+N_BUSES = 64
+STRIP_AUDIO = 0x40        # record types
+STRIP_INPUT = 0x41
+STRIP_AUX = 0x42
+STRIP_OUTPUT = 0x44
+INS_CHANNEL = 0x29E       # u16 in the instrument object: which channel strip it is
+PAN_CENTRE = 64           # pan range is 0 (left) to 127 (right)
 
 FLAG_MUTE = 0x1
-FLAG_TAKE_OFF = 0x10      # inactive take or comp inside a take folder
+FLAG_TAKE_OFF = 0x10      # the region does not play: inactive take or comp, or a region on a muted track
+TRACK_MUTE = 0x100        # track flag: the mute button of the track is on
 FLAG_LOOP = 0x1000
 NO_LENGTH = (0, 0xF0, 0x3FFFFFFF)
 
@@ -88,9 +111,32 @@ class AudioFile:
 
 
 @dataclass
+class Send:
+    bus: int              # 0-based: "Bus 1" is 0
+    level: float          # fader value 0..127. 90 = 0 dB
+    bypassed: bool
+
+
+@dataclass
+class Strip:
+    """Settings of one channel strip, from its record in the mixer object."""
+    kind: int             # STRIP_AUDIO or STRIP_AUX
+    number: int           # 0-based: "Audio 1" is 0
+    volume: float         # fader value 0..127. 90 = 0 dB. For an automated strip: the value at the playhead
+    pan: int              # 0..127. 64 = centre
+    solo: bool
+    flex: bool            # Flex Time is on for the track
+    stereo: bool
+    output_bus: int | None    # bus (0-based) that gets the output. None = an output pair
+    input_bus: int | None     # aux only: bus (0-based) that the aux listens to
+    sends: list[Send] = field(default_factory=list)
+
+
+@dataclass
 class Instrument:
     index: int
     name: str
+    strip: Strip | None = None    # None for MIDI instruments, outputs and the master
 
 
 @dataclass
@@ -148,11 +194,31 @@ class Event:
 
     @property
     def fade_in_ms(self):
-        return self.u32(4, 8)
+        """Linear fade at the region start."""
+        return self.u32(4, 12)
 
     @property
     def fade_out_ms(self):
-        return self.u32(4, 12)
+        """Fade at the region end. See `crossfade` for its type."""
+        return self.u32(4, 8)
+
+    @property
+    def crossfade(self):
+        """True if the end fade is an equal-power crossfade into the next region.
+
+        The crossfade is centred on the region end: half before it, half after it.
+        If False, the end fade is a linear fade-out that stops at the region end.
+        """
+        return self.rows[4][3] != 0
+
+    @property
+    def flex_markers(self):
+        """Flex markers as (sample, ticks) pairs, both counted from the region start.
+
+        The audio at `sample` plays at `ticks`. The last marker is the region end.
+        """
+        return [(_u32(r, 0), _u32(r, 12) + _u16(r, 10) / 65536.0)
+                for r in self.rows[5:] if r[7] == ROW_FLEX]
 
 
 @dataclass
@@ -175,6 +241,10 @@ class Document:
     sequences: dict[int, Sequence]
     tempo_events: list[tuple[float, float]]         # (position, bpm)
     signature_events: list[tuple[float, int, int]]  # (position, numerator, denominator)
+    # Instrument index -> automation points (position, controller, fader value 0..127, is node).
+    # GLOBAL_START is the project start. A node is a point that the user made.
+    # Logic writes more points between two nodes to draw the ramp; for those, "is node" is False.
+    automation: dict[int, list[tuple[float, int, float, bool]]] = field(default_factory=dict)
 
     @property
     def main(self) -> Sequence:
@@ -244,6 +314,66 @@ def _read_sequence(data, off, index) -> Sequence:
     )
 
 
+def _read_mixer(data, offsets) -> dict[tuple[int, int], bytes]:
+    """Find the mixer in the environment objects. Return its records by (type, number)."""
+    for o in offsets:
+        if o + MIXER_TABLE + 4 > len(data) or _u16(data, o + 0x0A) != OBJECT_TAG:
+            continue
+        first = _u32(data, o)         # offset of the first record = end of the offset table
+        if first < MIXER_TABLE + 4 or o + first > len(data) or _u32(data, o + MIXER_TABLE) != first:
+            continue
+        records = {}
+        for q in range(o + MIXER_TABLE, o + first, 4):
+            rel = _u32(data, q)
+            if rel == 0:
+                break
+            r = o + rel
+            if r + STRIP_HEADER_MIN <= len(data) and _u16(data, r + 0x0A) == OBJECT_TAG:
+                # The record is the header plus its blocks (sends, plug-in data).
+                size = max(_u32(data, r + 0x10), _u32(data, r), STRIP_HEADER_MIN)
+                records[(_u16(data, r + 4), _u16(data, r + 6))] = data[r:r + size]
+        if records:
+            return records
+    return {}
+
+
+def _read_strip(data, off, mixer, n_inputs, n_outputs) -> Strip | None:
+    """Find the channel strip record of the instrument object at `off`."""
+    if _u16(data, off) < INS_CHANNEL + 2:
+        return None
+    code = _u16(data, off + INS_CHANNEL)
+    # Codes 1.. are audio strips. Aux strips follow the prelisten strip (0x100) and the inputs.
+    key = (STRIP_AUDIO, code - 1) if 0 < code < 0x100 else (STRIP_AUX, code - 0x101 - n_inputs)
+    r = mixer.get(key)
+    if r is None:
+        return None
+    volume = _u32(r, 0x74) / 2 ** 24
+    if int(volume) != r[0x55]:        # +0x55 has the integer part
+        volume = float(r[0x55])
+    stereo = bool(r[0x56])
+
+    def bus(code, first):
+        """A routing code counts the hardware channels first. The 64 buses follow them."""
+        return code - first if first <= code < first + N_BUSES else None
+
+    sends = []
+    header = min(_u32(r, 0), len(r))
+    for q in range(STRIP_BLOCKS, header - 3, 4):
+        b = _u32(r, q)
+        if (header <= b and b + SEND_BLOCK_SIZE <= len(r) and _u32(r, b) == SEND_BLOCK_SIZE
+                and _u16(r, b + 0x0A) == OBJECT_TAG):
+            # A send counts the outputs one by one. A strip output counts them in pairs.
+            to = bus(_u32(r, b + 0x14), n_outputs)
+            if to is not None:
+                sends.append(Send(bus=to, level=_u32(r, b + 0x18) / 2 ** 24, bypassed=bool(r[b + 0x13])))
+    return Strip(kind=key[0], number=key[1], volume=volume, pan=r[0x59],
+                 solo=bool(r[0x58] & 0x01), flex=bool(r[0x54] & 0x04), stereo=stereo,
+                 output_bus=bus(_u16(r, 0x5C), n_outputs // 2),
+                 # A stereo aux counts the inputs in pairs. A mono aux counts them one by one.
+                 input_bus=bus(_u16(r, 0x5E), n_inputs // 2 if stereo else n_inputs) if key[0] == STRIP_AUX else None,
+                 sends=sends)
+
+
 def parse(data: bytes) -> Document:
     if data[:4] != MAGIC:
         raise FormatError("not a Logic 9 documentData file (bad magic)")
@@ -262,7 +392,11 @@ def parse(data: bytes) -> Document:
         return [(n, o) for n, o in enumerate(lists[i]) if o != null]
 
     audio_files = {n: _read_audio_file(data, o, n) for n, o in live(L_AUDIO_FILES)}
-    instruments = {n: Instrument(n, _cstr(data, o + 0x74, 32)) for n, o in live(L_INSTRUMENTS)}
+    mixer = _read_mixer(data, [o for _, o in live(L_ENVIRONMENT)])
+    n_inputs = sum(1 for kind, _ in mixer if kind == STRIP_INPUT)
+    n_outputs = sum(1 for kind, _ in mixer if kind == STRIP_OUTPUT)
+    instruments = {n: Instrument(n, _cstr(data, o + 0x74, 32), _read_strip(data, o, mixer, n_inputs, n_outputs))
+                   for n, o in live(L_INSTRUMENTS)}
     sequences = {n: _read_sequence(data, o, n) for n, o in live(L_SEQUENCES)}
     if MAIN_SEQUENCE not in sequences:
         raise FormatError("no arrange sequence")
@@ -277,7 +411,17 @@ def parse(data: bytes) -> Document:
         for ev in read_events(data, o + _u16(data, o)):
             if ev.status == EV_SIGNATURE and ev.rows[0][8] == 0:
                 sig.append((ev.pos, ev.rows[0][12], 1 << ev.rows[0][11]))
-    return Document(audio_files, instruments, sequences, sorted(tempo), sorted(sig))
+    automation: dict[int, list[tuple[float, int, float, bool]]] = {}
+    folder = sequences.get(AUTOMATION_SEQUENCE)
+    for ev in folder.regions if folder else []:
+        sub = sequences.get(ev.sequence) if ev.status == EV_FOLDER else None
+        if sub is None:
+            continue
+        points = [(e.pos, e.rows[0][12], _u32(e.rows[0], 8) / 2 ** 24, e.rows[0][15] != POINT_GENERATED)
+                  for e in sub.events if e.status == EV_FADER]
+        if points:
+            automation.setdefault(ev.instrument, []).extend(points)
+    return Document(audio_files, instruments, sequences, sorted(tempo), sorted(sig), automation)
 
 
 def load(path) -> Document:

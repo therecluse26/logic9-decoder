@@ -55,22 +55,42 @@ def _item(lines, clip: Clip, path_text: str):
     lines.append(f"      LENGTH {_n(clip.length)}")
     lines.append(f"      LOOP {1 if clip.looped else 0}")
     lines.append(f"      MUTE {1 if clip.muted else 0} 0")
-    if clip.fade_in:
-        lines.append(f"      FADEIN 1 {_n(clip.fade_in)} 0 1 0 0 0")
-    if clip.fade_out:
-        lines.append(f"      FADEOUT 1 {_n(clip.fade_out)} 0 1 0 0 0")
+    # Shape 0 is linear. Shape 1 is REAPER's default curve, which is equal power in a crossfade.
+    # Always write both lines: an absent line gives the item REAPER's default fade.
+    shape = 1 if clip.fade_in_equal_power else 0
+    lines.append(f"      FADEIN {shape} {_n(clip.fade_in)} 0 {shape} 0 0 0")
+    shape = 1 if clip.fade_out_equal_power else 0
+    lines.append(f"      FADEOUT {shape} {_n(clip.fade_out)} 0 {shape} 0 0 0")
     lines.append(f"      NAME {_q(clip.name)}")
-    if clip.looped:
+    if clip.looped or clip.stretch:
         # A section source makes REAPER loop the region, not the whole file.
+        # It also makes the stretch marker times count from the clip start.
         lines.append("      SOFFS 0")
+        lines.append("      PLAYRATE 1 1 0 -1 0 0.0025")
         lines.append("      <SOURCE SECTION")
         lines.append(f"        LENGTH {_n(clip.source_length)}")
         lines.append(f"        STARTPOS {_n(clip.offset)}")
         _source(lines, "        ", path_text)
         lines.append("      >")
+        if clip.stretch:
+            lines.append("      SM " + " + ".join(f"{_n(t)} {_n(src)}" for t, src in clip.stretch))
     else:
         lines.append(f"      SOFFS {_n(clip.offset)}")
+        # Rate, then 1 = keep the pitch.
+        lines.append(f"      PLAYRATE {_n(clip.rate)} 1 0 -1 0 0.0025")
         _source(lines, "      ", path_text)
+    lines.append("    >")
+
+
+def _envelope(lines, tag, points):
+    lines.append(f"    <{tag}")
+    lines.append("      ACT 1 -1")
+    lines.append("      VIS 1 1 1")
+    lines.append("      LANEHEIGHT 0 0")
+    lines.append("      ARM 0")
+    lines.append("      DEFSHAPE 0 -1 -1")
+    for sec, value in points:
+        lines.append(f"      PT {_n(sec)} {_n(value)} 0")
     lines.append("    >")
 
 
@@ -92,9 +112,30 @@ def write(arr: Arrangement, out_path: Path, search_root: Path) -> list[str]:
             sig = f" {num + 65536 * den} 0 1" if i == 0 else ""
             lines.append(f"    PT {_n(sec)} {_n(bpm)} 1{sig}")
         lines.append("  >")
+    number = {id(t): i for i, t in enumerate(arr.tracks)}
     for track in arr.tracks:
         lines.append("  <TRACK")
         lines.append(f"    NAME {_q(track.name)}")
+        # Volume (gain), pan (-1 = left), pan law (-1 = project default).
+        lines.append(f"    VOLPAN {_n(track.gain)} {_n(track.pan)} -1 -1 1")
+        lines.append(f"    MUTESOLO {1 if track.muted else 0} 0 0")
+        # Bus routing: a bus track receives from each source track, after the fader and pan (mode 0).
+        # Fields: source track, mode, gain, pan, mute, ...
+        for source in arr.tracks:
+            if any(bus is track for bus in source.outputs):
+                lines.append(f"    AUXRECV {number[id(source)]} 0 1 0 0 0 0 0 0 -1:U 0 -1 ''")
+            for bus, gain, muted in source.sends:
+                if bus is track:
+                    lines.append(f"    AUXRECV {number[id(source)]} 0 {_n(gain)} 0 {1 if muted else 0} "
+                                 "0 0 0 0 -1:U 0 -1 ''")
+        if track.outputs:
+            lines.append("    MAINSEND 0 0")     # the audio goes to the bus track only
+        if track.volume:
+            # Track volume envelope. No VOLTYPE line: the values are plain gain (1 = 0 dB, 2 = +6 dB).
+            _envelope(lines, "VOLENV2", track.volume)
+        if track.pan_points:
+            # A REAPER pan envelope has the opposite sign of the pan control: 1 = left, -1 = right.
+            _envelope(lines, "PANENV2", [(sec, -pan) for sec, pan in track.pan_points])
         for clip in track.clips:
             path = find_audio(clip.file, index)
             if path is None:
