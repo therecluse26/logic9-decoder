@@ -69,11 +69,34 @@ One quarter note is 960 ticks. Status `0xf1` ends the list.
 | 4 | u8 at 3 | type of the end fade. `0` = linear fade-out. `5` = equal-power crossfade (verified) |
 | 5+ | byte 7 = `0xaa` | flex markers. See below |
 
-Flags: `0x1` = muted (verified). `0x10` = the region does not play (verified). `0x1000` = loop.
+Flags: `0x1` = muted (verified). `0x10` = the region does not play (verified). `0x200` = loop (verified).
 `0x10` is on an inactive take or comp in a take folder, and on each arrange region of a muted track.
-Not decoded: `0x100`, `0x200`, `0x4000`, `0x10000000`, `0x20000000`, `0x80000000`.
+Not decoded: `0x100`, `0x1000`, `0x4000`, `0x10000000`, `0x20000000`, `0x80000000`.
 
-The loop length is a whole multiple of the region length in all 16 samples.
+Loop: in `Metal song oct 5`, each of the 49 regions with `0x200` has a length in row 1. No region without `0x200` has one.
+35 of them also have `0x1000`. 14 do not, and the screenshot shows their loops.
+A loop ends where the next region on the track starts. The length in row 1 already includes this cut.
+So the loop length is not always a whole multiple of the region length (28800 for a region of 7680 ticks).
+A looped audio region with flex markers repeats its markers in each pass. The converter writes one clip for each pass.
+
+### MIDI regions
+
+A MIDI region is a `0x20` region that points to a sequence with no tracks. The events of that sequence are MIDI events.
+Sequence header `+0x254` u32 = length of the region in ticks, without loops.
+In the sequence, position 38400 is the region start (not 34560).
+
+| Event | Rows | Layout |
+|---|---|---|
+| note | 2 | Row 0: byte 0 = `0x90` + channel, byte 12 = pitch, byte 11 = velocity. Row 1: u32 at 12 + u16 at 10 / 65536 = length in ticks |
+| controller | 1 | byte 0 = `0xb0` + channel, byte 12 = controller number, byte 11 = value |
+
+A played note can start some ticks before 38400 (62 ticks in `Song 1`). The converter moves it to the region start.
+A note at or after the region length does not play: the region was made shorter. The converter drops it.
+Not decoded: byte 15 of row 0 (`0x80` on some notes), the region parameters (transposition, quantize, velocity).
+Other MIDI events (pitch bend, program change, aftertouch) are read with the controller layout (assumed: no sample has one).
+
+Verified: the note times of `Metal song oct 5` match the drum onsets of its bounce in each section, with a constant lag of 20 ms.
+The sections have tempo 130 and 155, and signatures 4/4, 15/4, 2/4 and 13/8.
 
 ### Fades
 
@@ -103,7 +126,11 @@ A clip with one marker and rate 0.616 matches the bounce with correlation 0.85 a
 - Sequence header `+0x2f8` (i32) = start of the sequence in ticks from bar 1.
   For the arrange sequence it gives the bar number at the project start: `1 + value / ticks per bar`.
 - Automation points use a different origin: 38400 is the project start (verified against a stem).
-- The first tempo event is at 38400 in all samples. The reader uses the same origin for tempo (assumed).
+- The first tempo event is at 38400 in all samples. Tempo events use the same origin (verified with `Metal song oct 5`: 3 tempo events).
+- Signature events use the same origin, but the first one is at 0. The signature at the project start is the last event at or before 38400.
+  Verified: in `Metal song oct 5`, the regions start on the bar lines of the 15/4 and 13/8 sections (lengths 14400 and 6240 ticks).
+- A tempo or signature event can be in the file two times. The reader drops the copy.
+- The MIDI events of a MIDI region use 38400 as the region start.
 - The locators in the header use a third origin: bar 1 = 38400 (verified).
 
 Verified: each track of a converted project has the same lag against the bounce (onset correlation).
@@ -180,8 +207,13 @@ Region record: `+0x06` u64 first sample, `+0x0e` u64 file time stamp (1 hour = b
 | `1` to `0xff` | audio strip. Record type `0x40`, number = code − 1 |
 | `0x100` | prelisten |
 | `0x101 + inputs + n` | aux strip `n` (0-based). Record type `0x42`. `inputs` = count of type `0x41` records |
-| above the aux strips | software instruments (not decoded) |
+| `0x101 + inputs + aux + n` | software instrument strip `n` (0-based). Record type `0x43`. `aux` = count of type `0x42` records |
 | `0x2xx`, `0x3xx` | click, master, output (not decoded) |
+
+Software instruments: in `Metal song oct 5`, the 3 drum tracks map to `Inst 1`, `Inst 2`, `Inst 3`.
+`Inst 1` has the preset `Aranea Stripped.aupreset`, and the regions of that track have the name `Aranea1`.
+In `Song 1`, `Yamaha Grand Piano` maps to `Inst 2`, which has the preset `2.3s_Dark Piano Hall.pst`.
+The fader, pan, output and send fields are the same as for an audio strip (assumed).
 
 `+0x2a1` u8 MIDI channel. For an aux it is equal to `n` in all samples.
 
@@ -265,5 +297,6 @@ If a bus track also gets track outputs, the converter mutes only the send.
 - Plug-in settings (blocks of type 1 in the mixer records).
 - The fader of the output and master strips (90 = 0 dB in all samples).
 - The pan law of the project.
-- MIDI region content.
-- Projects with more than one tempo or signature event. No sample has one.
+- MIDI region parameters (transposition, quantize, velocity, delay) and region flag `0x1000`.
+- The instrument plug-in of a software instrument strip and its settings.
+- Tempo curves. All tempo events in the samples are steps.

@@ -4,7 +4,7 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
-from .convert import Arrangement, Clip
+from .convert import Arrangement, Clip, MidiClip
 
 SOURCE_TYPES = {".mp3": "MP3", ".flac": "FLAC", ".ogg": "VORBIS"}
 
@@ -82,6 +82,40 @@ def _item(lines, clip: Clip, path_text: str):
     lines.append("    >")
 
 
+def _midi_item(lines, clip: MidiClip):
+    lines.append("    <ITEM")
+    lines.append(f"      POSITION {_n(clip.position)}")
+    lines.append(f"      LENGTH {_n(clip.length)}")
+    lines.append(f"      LOOP {1 if clip.looped else 0}")
+    lines.append(f"      MUTE {1 if clip.muted else 0} 0")
+    lines.append("      FADEIN 0 0 0 0 0 0 0")
+    lines.append("      FADEOUT 0 0 0 0 0 0 0")
+    lines.append(f"      NAME {_q(clip.name)}")
+    lines.append("      SOFFS 0")
+    lines.append("      <SOURCE MIDI")
+    # Event times are ticks, 960 for each quarter note. The source follows the project tempo.
+    lines.append("        HASDATA 1 960 QN")
+    last = 0
+    for tick, status, data1, data2 in clip.events:
+        lines.append(f"        E {tick - last} {status:02x} {data1:02x} {data2:02x}")
+        last = tick
+    # The "all notes off" event gives the length of the source: one pass of the loop.
+    lines.append(f"        E {clip.source_ticks - last} b0 7b 00")
+    lines.append("      >")
+    lines.append("    >")
+
+
+def _tempo_points(arr):
+    """Merge tempo and signature changes: (seconds, bpm, signature or None), sorted."""
+    changes = {sec: (num, den) for sec, num, den in arr.signatures}
+    changes[arr.tempo[0][0]] = arr.signature if arr.tempo[0][0] not in changes else changes[arr.tempo[0][0]]
+    points = []
+    for sec in sorted(set(changes) | {sec for sec, _ in arr.tempo}):
+        bpm = [b for s, b in arr.tempo if s <= sec][-1] if sec >= arr.tempo[0][0] else arr.tempo[0][1]
+        points.append((sec, bpm, changes.get(sec)))
+    return points
+
+
 def _envelope(lines, tag, points):
     lines.append(f"    <{tag}")
     lines.append("      ACT 1 -1")
@@ -105,11 +139,12 @@ def write(arr: Arrangement, out_path: Path, search_root: Path) -> list[str]:
     lines.append(f"  PROJOFFS 0 {arr.start_bar - 1} 0")
     lines.append(f"  SAMPLERATE {arr.sample_rate} 0 0")
     lines.append(f"  TEMPO {_n(arr.tempo[0][1])} {num} {den}")
-    if len(arr.tempo) > 1:
+    points = _tempo_points(arr)
+    if len(points) > 1:
         lines.append("  <TEMPOENVEX")
-        for i, (sec, bpm) in enumerate(arr.tempo):
+        for sec, bpm, signature in points:
             # shape 1 = square: the tempo holds until the next point, as in Logic.
-            sig = f" {num + 65536 * den} 0 1" if i == 0 else ""
+            sig = f" {signature[0] + 65536 * signature[1]} 0 1" if signature else ""
             lines.append(f"    PT {_n(sec)} {_n(bpm)} 1{sig}")
         lines.append("  >")
     number = {id(t): i for i, t in enumerate(arr.tracks)}
@@ -136,6 +171,8 @@ def write(arr: Arrangement, out_path: Path, search_root: Path) -> list[str]:
         if track.pan_points:
             # A REAPER pan envelope has the opposite sign of the pan control: 1 = left, -1 = right.
             _envelope(lines, "PANENV2", [(sec, -pan) for sec, pan in track.pan_points])
+        for clip in track.midi:
+            _midi_item(lines, clip)
         for clip in track.clips:
             path = find_audio(clip.file, index)
             if path is None:

@@ -29,6 +29,7 @@ GLOBAL_START = 38400      # position of the project start in the tempo and autom
 
 SEQ_BASE_SIZE = 0x32E     # sequence header size without track records
 SEQ_START = 0x2F8         # i32: start of the sequence, in ticks from bar 1
+SEQ_LENGTH = 0x254        # u32 in the sequence header: length of a MIDI region in ticks
 TRACK_REC_SIZE = 60
 AUDIO_FILE_BASE_SIZE = 0x71A   # audio file object with one region
 AUDIO_REGION_SIZE = 0x2C8
@@ -56,6 +57,7 @@ N_BUSES = 64
 STRIP_AUDIO = 0x40        # record types
 STRIP_INPUT = 0x41
 STRIP_AUX = 0x42
+STRIP_INSTRUMENT = 0x43
 STRIP_OUTPUT = 0x44
 INS_CHANNEL = 0x29E       # u16 in the instrument object: which channel strip it is
 PAN_CENTRE = 64           # pan range is 0 (left) to 127 (right)
@@ -63,7 +65,9 @@ PAN_CENTRE = 64           # pan range is 0 (left) to 127 (right)
 FLAG_MUTE = 0x1
 FLAG_TAKE_OFF = 0x10      # the region does not play: inactive take or comp, or a region on a muted track
 TRACK_MUTE = 0x100        # track flag: the mute button of the track is on
-FLAG_LOOP = 0x1000
+FLAG_LOOP = 0x200         # the region loops. Row 1 has its length with the loops
+MIDI_KINDS = (0x90, 0xA0, 0xB0, 0xC0, 0xD0, 0xE0)   # status high nibble of the MIDI events in a MIDI region
+MIDI_NOTE = 0x90
 NO_LENGTH = (0, 0xF0, 0x3FFFFFFF)
 
 
@@ -120,7 +124,7 @@ class Send:
 @dataclass
 class Strip:
     """Settings of one channel strip, from its record in the mixer object."""
-    kind: int             # STRIP_AUDIO or STRIP_AUX
+    kind: int             # STRIP_AUDIO, STRIP_AUX or STRIP_INSTRUMENT
     number: int           # 0-based: "Audio 1" is 0
     volume: float         # fader value 0..127. 90 = 0 dB. For an automated strip: the value at the playhead
     pan: int              # 0..127. 64 = centre
@@ -222,16 +226,42 @@ class Event:
 
 
 @dataclass
+class MidiEvent:
+    tick: float           # ticks from the region start
+    status: int           # MIDI status byte with the channel: 0x90 note, 0xb0 controller
+    data1: int            # pitch, or controller number
+    data2: int            # velocity, or controller value
+    length: float = 0.0   # notes only: ticks
+
+
+@dataclass
 class Sequence:
     index: int
     name: str
     start: int            # start in ticks from bar 1 (Logic keeps this as a cache)
     tracks: list[Track]
     events: list[Event]
+    length: int = 0       # MIDI region: length in ticks, without loops
 
     @property
     def regions(self):
         return [e for e in self.events if e.is_region]
+
+    @property
+    def midi(self):
+        """The MIDI events of a MIDI region. GLOBAL_START is the region start."""
+        out = []
+        for e in self.events:
+            kind = e.status & 0xF0
+            if kind not in MIDI_KINDS:
+                continue
+            length = 0.0
+            if kind == MIDI_NOTE:
+                if len(e.rows) < 2:
+                    continue
+                length = _u32(e.rows[1], 12) + _u16(e.rows[1], 10) / 65536.0
+            out.append(MidiEvent(e.pos - GLOBAL_START, e.status, e.rows[0][12] & 0x7F, e.rows[0][11] & 0x7F, length))
+        return out
 
 
 @dataclass
@@ -311,6 +341,7 @@ def _read_sequence(data, off, index) -> Sequence:
         index=index, name=_cstr(data, off + 16, 32) or _cstr(data, off + 0x22C, 32),
         start=_i32(data, off + SEQ_START) if size >= SEQ_BASE_SIZE else 0,
         tracks=tracks, events=read_events(data, off + size),
+        length=_u32(data, off + SEQ_LENGTH) if size >= SEQ_BASE_SIZE else 0,
     )
 
 
@@ -337,13 +368,19 @@ def _read_mixer(data, offsets) -> dict[tuple[int, int], bytes]:
     return {}
 
 
-def _read_strip(data, off, mixer, n_inputs, n_outputs) -> Strip | None:
+def _read_strip(data, off, mixer, n_inputs, n_outputs, n_aux) -> Strip | None:
     """Find the channel strip record of the instrument object at `off`."""
     if _u16(data, off) < INS_CHANNEL + 2:
         return None
     code = _u16(data, off + INS_CHANNEL)
-    # Codes 1.. are audio strips. Aux strips follow the prelisten strip (0x100) and the inputs.
-    key = (STRIP_AUDIO, code - 1) if 0 < code < 0x100 else (STRIP_AUX, code - 0x101 - n_inputs)
+    # Codes 1.. are audio strips. The prelisten strip (0x100), the inputs, the aux strips
+    # and the software instruments follow, in this order.
+    if 0 < code < 0x100:
+        key = (STRIP_AUDIO, code - 1)
+    elif code - 0x101 - n_inputs < n_aux:
+        key = (STRIP_AUX, code - 0x101 - n_inputs)
+    else:
+        key = (STRIP_INSTRUMENT, code - 0x101 - n_inputs - n_aux)
     r = mixer.get(key)
     if r is None:
         return None
@@ -395,7 +432,8 @@ def parse(data: bytes) -> Document:
     mixer = _read_mixer(data, [o for _, o in live(L_ENVIRONMENT)])
     n_inputs = sum(1 for kind, _ in mixer if kind == STRIP_INPUT)
     n_outputs = sum(1 for kind, _ in mixer if kind == STRIP_OUTPUT)
-    instruments = {n: Instrument(n, _cstr(data, o + 0x74, 32), _read_strip(data, o, mixer, n_inputs, n_outputs))
+    n_aux = sum(1 for kind, _ in mixer if kind == STRIP_AUX)
+    instruments = {n: Instrument(n, _cstr(data, o + 0x74, 32), _read_strip(data, o, mixer, n_inputs, n_outputs, n_aux))
                    for n, o in live(L_INSTRUMENTS)}
     sequences = {n: _read_sequence(data, o, n) for n, o in live(L_SEQUENCES)}
     if MAIN_SEQUENCE not in sequences:
@@ -421,7 +459,8 @@ def parse(data: bytes) -> Document:
                   for e in sub.events if e.status == EV_FADER]
         if points:
             automation.setdefault(ev.instrument, []).extend(points)
-    return Document(audio_files, instruments, sequences, sorted(tempo), sorted(sig), automation)
+    # A tempo or signature event can be in the file two times.
+    return Document(audio_files, instruments, sequences, sorted(set(tempo)), sorted(set(sig)), automation)
 
 
 def load(path) -> Document:

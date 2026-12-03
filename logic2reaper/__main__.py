@@ -13,8 +13,8 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(
         prog="logic2reaper",
         description="Convert a Logic Pro 9 project (.logic) to a REAPER project (.rpp). "
-                    "Audio clips, faders, pan, bus routing, sends, volume and pan automation. "
-                    "No plug-ins, no MIDI.")
+                    "Audio clips, MIDI clips, faders, pan, bus routing, sends, volume and pan automation, "
+                    "tempo and signature changes. No plug-ins: a software instrument track gets its notes only.")
     ap.add_argument("project", type=Path, help="the .logic package folder")
     ap.add_argument("-o", "--output", type=Path,
                     help="output .rpp file (default: next to the .logic package)")
@@ -38,6 +38,9 @@ def main(argv=None) -> int:
     if args.list:
         for i, track in enumerate(arr.tracks, 1):
             print(f"{i:3} {track.name}")
+            for m in track.midi:
+                flags = "".join(("M" if m.muted else "", "L" if m.looped else ""))
+                print(f"      {m.position:10.3f}s  {m.length:9.3f}s  {flags:3} {m.name}  [MIDI, {m.notes} notes]")
             for c in track.clips:
                 flags = "".join(("M" if c.muted else "", "L" if c.looped else "", "F" if c.stretch or c.rate != 1 else ""))
                 print(f"      {c.position:10.3f}s  {c.length:9.3f}s  {flags:3} {c.name}  [{c.file.name} @{c.offset:.3f}s]")
@@ -55,7 +58,15 @@ def main(argv=None) -> int:
     clips = sum(len(t.clips) for t in arr.tracks)
     print(f"{len(arr.tracks)} tracks, {clips} clips, tempo {arr.tempo[0][1]:g}, "
           f"project starts at bar {arr.start_bar}")
-    print(f"skipped: {arr.skipped_takes} inactive takes, {arr.skipped_midi} MIDI or empty regions")
+    print(f"skipped: {arr.skipped_takes} inactive takes, {arr.skipped_midi} empty regions")
+    midi = [m for t in arr.tracks for m in t.midi]
+    if midi:
+        print(f"midi: {len(midi)} MIDI clips ({sum(m.notes for m in midi)} notes) on "
+              f"{sum(1 for t in arr.tracks if t.midi)} tracks; put an instrument plug-in on each track to hear them")
+    if arr.early_notes:
+        print(f"midi: {arr.early_notes} notes start just before their region; they were moved to the region start")
+    if len(arr.tempo) > 1 or arr.signatures:
+        print(f"tempo: {len(arr.tempo)} tempo events, {len(arr.signatures)} signature changes")
     if arr.muted_tracks:
         print(f"muted: {len(arr.muted_tracks)} tracks had mute on in Logic: {', '.join(arr.muted_tracks)}")
     faders = sum(1 for t in arr.tracks if t.gain != 1.0)

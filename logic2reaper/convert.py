@@ -8,6 +8,9 @@ from .logic9 import EV_AUDIO, FOLDER_START, GLOBAL_START, TICKS_PER_QUARTER
 
 
 FLEX_TOLERANCE = 0.0005   # seconds. Smaller flex moves are rounding, not edits.
+LOOP_REST = 0.01          # seconds. Do not add a loop pass that is shorter.
+# A played note can start a little before its MIDI region. Up to this many ticks, keep the note.
+EARLY_NOTE_TICKS = TICKS_PER_QUARTER // 4
 
 # How to convert the points that Logic generated between two automation nodes.
 POINTS_FIT = "fit"        # keep the nodes, plus the fewest generated points that keep the curve
@@ -38,10 +41,24 @@ class Clip:
 
 
 @dataclass
+class MidiClip:
+    name: str
+    position: float       # seconds from the project start
+    length: float         # seconds, with the loops
+    source_ticks: int     # length of the MIDI region in ticks (one pass of the loop)
+    # (tick from the clip start, status, data 1, data 2), sorted. A note is a note-on and a note-off.
+    events: list[tuple[int, int, int, int]] = field(default_factory=list)
+    notes: int = 0
+    muted: bool = False
+    looped: bool = False
+
+
+@dataclass
 class OutTrack:
     name: str
     instrument: int = 0   # index of the Logic channel strip
     clips: list[Clip] = field(default_factory=list)
+    midi: list[MidiClip] = field(default_factory=list)
     gain: float = 1.0     # fader. 1 = 0 dB
     pan: float = 0.0      # -1 = left, 1 = right
     volume: list[tuple[float, float]] = field(default_factory=list)       # (seconds, gain) automation points
@@ -57,9 +74,12 @@ class OutTrack:
 class Arrangement:
     tracks: list[OutTrack]
     tempo: list[tuple[float, float]]   # (seconds from project start, bpm)
-    signature: tuple[int, int]
+    signature: tuple[int, int]         # signature at the project start
     start_bar: int                     # bar number at the project start (Logic has a bar 0)
     sample_rate: int
+    # Signature changes after the project start: (seconds, numerator, denominator).
+    signatures: list[tuple[float, int, int]] = field(default_factory=list)
+    early_notes: int = 0               # MIDI notes that start just before their region; moved to its start
     skipped_takes: int = 0
     skipped_midi: int = 0
     trimmed_overlaps: int = 0
@@ -110,7 +130,14 @@ def arrange(doc: logic9.Document, points: str = POINTS_FIT) -> Arrangement:
     # Region positions: FOLDER_START is the project start.
     tempo_ticks = [(pos - GLOBAL_START, bpm) for pos, bpm in doc.tempo_events] or [(0.0, 120.0)]
     tmap = TempoMap(tempo_ticks)
-    num, den = (doc.signature_events[0][1:] if doc.signature_events else (4, 4))
+    # The signature at the project start is the last event at or before it.
+    num, den = 4, 4
+    signatures = []
+    for pos, n, d in doc.signature_events:
+        if pos <= GLOBAL_START:
+            num, den = n, d
+        else:
+            signatures.append((tmap.seconds(pos - GLOBAL_START), n, d))
     ticks_per_bar = TICKS_PER_QUARTER * 4 * num // den
 
     rates = [f.sample_rate for f in doc.audio_files.values() if f.sample_rate]
@@ -118,6 +145,7 @@ def arrange(doc: logic9.Document, points: str = POINTS_FIT) -> Arrangement:
         tracks=[OutTrack(_instrument_name(doc, t.instrument), t.instrument) for t in main.tracks],
         tempo=[(tmap.seconds(max(t, 0.0)), bpm) for t, bpm in tempo_ticks],
         signature=(num, den),
+        signatures=signatures,
         start_bar=_bar_number(main.start, ticks_per_bar),
         sample_rate=max(set(rates), key=rates.count) if rates else 44100,
     )
@@ -132,39 +160,99 @@ def arrange(doc: logic9.Document, points: str = POINTS_FIT) -> Arrangement:
         tick = origin + ev.pos - FOLDER_START
         position = tmap.seconds(tick)
         source_length = region.length / rate
-        length = source_length
-        play_rate, stretch = 1.0, []
-        if ev.loop_ticks is not None:
-            length = tmap.seconds(tick + ev.loop_ticks) - position
-        else:
-            # Flex markers: the audio at `sample` plays at `ticks` after the region start.
+
+        def flex(start):
+            """Flex markers of a pass that starts at tick `start`: [seconds, source seconds], or None.
+
+            The audio at `sample` plays at `ticks` after the region start.
+            """
+            t0 = tmap.seconds(start)
             points = [[0.0, 0.0]]
             for sample, ticks in ev.flex_markers:
-                t, src = tmap.seconds(tick + ticks) - position, sample / rate
+                t, src = tmap.seconds(start + ticks) - t0, sample / rate
                 if t > points[-1][0] and src > points[-1][1] and sample <= region.length:
                     points.append([t, src])
-            if len(points) > 1 and any(abs(t - src) > FLEX_TOLERANCE for t, src in points):
-                if points[-1][1] < source_length:      # keep the play rate up to the region end
-                    points.append([points[-1][0] + source_length - points[-1][1], source_length])
-                length = points[-1][0]
-                arr.flexed += 1
-                if len(points) == 2:
-                    play_rate = source_length / length
-                else:
-                    stretch = points
-        if position < 0:
-            arr.warnings.append(f"clip '{region.name}' starts before the project start; it was moved to 0")
-            position = 0.0
-        out.clips.append(Clip(
-            name=region.name or f.name, file=f, position=position, length=length,
-            offset=region.start / rate, source_length=source_length,
-            muted=muted or bool(ev.flags & logic9.FLAG_MUTE),
-            looped=ev.loop_ticks is not None,
-            fade_in=min(ev.fade_in_ms / 1000.0, length),
-            fade_out=0.0 if ev.crossfade else min(ev.fade_out_ms / 1000.0, length),
-            crossfade=ev.fade_out_ms / 1000.0 if ev.crossfade else 0.0,
-            rate=play_rate, stretch=stretch,
-        ))
+            if len(points) < 2 or all(abs(t - src) <= FLEX_TOLERANCE for t, src in points):
+                return None
+            if points[-1][1] < source_length:      # keep the play rate up to the region end
+                points.append([points[-1][0] + source_length - points[-1][1], source_length])
+            return points
+
+        def clip(position, length, looped, points, first=True, last=True):
+            if position < 0:
+                arr.warnings.append(f"clip '{region.name}' starts before the project start; it was moved to 0")
+                position = 0.0
+            play_rate, stretch = 1.0, []
+            if points and len(points) == 2:
+                play_rate = source_length / points[-1][0]
+            elif points:
+                stretch = points
+            fade_out = ev.fade_out_ms / 1000.0 if last else 0.0
+            out.clips.append(Clip(
+                name=region.name or f.name, file=f, position=position, length=length,
+                offset=region.start / rate, source_length=source_length,
+                muted=muted or bool(ev.flags & logic9.FLAG_MUTE), looped=looped,
+                fade_in=min(ev.fade_in_ms / 1000.0, length) if first else 0.0,
+                fade_out=0.0 if ev.crossfade else min(fade_out, length),
+                crossfade=fade_out if ev.crossfade else 0.0,
+                rate=play_rate, stretch=stretch,
+            ))
+
+        points = flex(tick)
+        if points:
+            arr.flexed += 1
+        if ev.loop_ticks is None:
+            clip(position, points[-1][0] if points else source_length, False, points)
+        elif not points:
+            clip(position, tmap.seconds(tick + ev.loop_ticks) - position, True, None)
+        else:
+            # A REAPER loop does not repeat stretch markers. So write one clip for each pass.
+            end = tmap.seconds(tick + ev.loop_ticks)
+            # Length of one pass in ticks, if the last flex marker is at the region end.
+            period = max((ticks for _, ticks in ev.flex_markers), default=0)
+            if abs(tmap.seconds(tick + period) - position - points[-1][0]) > FLEX_TOLERANCE:
+                period = 0
+            start_tick, start, first = tick, position, True
+            while end - start > LOOP_REST:
+                length = min(points[-1][0], end - start)
+                last = end - start - length <= LOOP_REST
+                clip(start, length, False, points, first, last)
+                start, first = start + points[-1][0], False
+                if period:
+                    # The tempo can change in the loop. Then each pass has its own marker times.
+                    start_tick += period
+                    start = tmap.seconds(start_tick)
+                    points = flex(start_tick) or points
+
+    def add_midi(ev, sub, out, origin, muted):
+        """Add a MIDI region. In its sequence, GLOBAL_START is the region start."""
+        events = sub.midi
+        ends = [e.tick + e.length for e in events]
+        # Older saves can have no length. Then use the last event, up to the next whole bar.
+        source_ticks = sub.length or -(-int(max(ends)) // ticks_per_bar) * ticks_per_bar
+        tick = origin + ev.pos - FOLDER_START
+        position = tmap.seconds(tick)
+        total = ev.loop_ticks if ev.loop_ticks is not None else source_ticks
+        clip = MidiClip(name=sub.name, position=max(position, 0.0),
+                        length=tmap.seconds(tick + total) - position, source_ticks=source_ticks,
+                        muted=muted or bool(ev.flags & logic9.FLAG_MUTE), looped=ev.loop_ticks is not None)
+        for e in events:
+            start = int(round(e.tick))
+            if -EARLY_NOTE_TICKS <= start < 0:
+                start = 0
+                arr.early_notes += e.status & 0xF0 == logic9.MIDI_NOTE
+            if not 0 <= start < source_ticks:
+                continue
+            if e.status & 0xF0 == logic9.MIDI_NOTE:
+                # REAPER stops a note at the item end. Order: a note-off sorts before a note-on.
+                end = min(max(int(round(e.tick + e.length)), start + 1), source_ticks)
+                clip.events.append((start, e.status, e.data1, max(e.data2, 1)))
+                clip.events.append((end, e.status & 0x0F | 0x80, e.data1, 0))
+                clip.notes += 1
+            else:
+                clip.events.append((start, e.status, e.data1, e.data2))
+        clip.events.sort(key=lambda m: (m[0], m[1] & 0xF0 == logic9.MIDI_NOTE))
+        out.midi.append(clip)
 
     def walk(seq, out, origin, muted, depth):
         """Add the regions of a folder to one output track."""
@@ -179,8 +267,11 @@ def arrange(doc: logic9.Document, points: str = POINTS_FIT) -> Arrangement:
             add_audio(ev, out, origin, muted)
             return
         sub = doc.sequences.get(ev.sequence)
+        if sub is not None and not sub.regions and sub.midi:
+            add_midi(ev, sub, out, origin, muted)
+            return
         if sub is None or not sub.regions:
-            arr.skipped_midi += 1      # MIDI region or empty folder
+            arr.skipped_midi += 1      # empty MIDI region or empty folder
             return
         if depth > 16:
             arr.warnings.append(f"folder '{sub.name}' is nested too deep; it was skipped")
@@ -204,9 +295,10 @@ def arrange(doc: logic9.Document, points: str = POINTS_FIT) -> Arrangement:
             arr.muted_tracks.append(out.name)
         add_region(ev, out, 0.0, False, 0)
     # An open take folder puts placeholder tracks (instrument 0) below its track. Drop them.
-    arr.tracks = [t for t in arr.tracks if t.instrument or t.clips]
+    arr.tracks = [t for t in arr.tracks if t.instrument or t.clips or t.midi]
     _apply_mixer(doc, arr, tmap, points)
     for t in arr.tracks:
+        t.midi.sort(key=lambda c: c.position)
         t.clips.sort(key=lambda c: c.position)
         _trim_overlaps(t.clips, arr)
         _apply_crossfades(t.clips, arr)
